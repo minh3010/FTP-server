@@ -204,11 +204,12 @@ void FTPServer::startNewSession(TcpSocket* slave)
 void FTPServer::initCmd(){
     addCmd(USER, FUNC_CAST(&FTPSession::doUser));
     addCmd(PASS, FUNC_CAST(&FTPSession::doPass));
-   /* addCmd(PASV, FUNC_CAST(&FTPSession::doPasv));
+    addCmd(PASV, FUNC_CAST(&FTPSession::doPasv));
     addCmd(LIST, FUNC_CAST(&FTPSession::doList));
     addCmd(STOR, FUNC_CAST(&FTPSession::doStor));
     addCmd(DELE, FUNC_CAST(&FTPSession::doDele));
     addCmd(MKD, FUNC_CAST(&FTPSession::doMkd));
-    addCmd(CWD, FUNC_CAST(&FTPSession::doCwd));*/
+    addCmd(CWD, FUNC_CAST(&FTPSession::doCwd));
+
     addCmd(QUIT, FUNC_CAST(&FTPSession::doQuit));
 }

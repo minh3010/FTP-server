@@ -2,9 +2,15 @@
 #include <algorithm>    // std::find
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <chrono>
+#include <ctime>
+#include <cstdio>
 #include "ftpsession.h"
 #include "ftpserverconfig.h"
 
+// So giay toi da cho client mo ket noi du lieu sau lenh LIST
+static const long DATA_ACCEPT_TIMEOUT = 1000;
 
 FTPSession::FTPSession(TcpSocket* slave,ServerConfig* conf):Session(slave,conf)
 {
@@ -27,6 +33,7 @@ FTPSession::~FTPSession()
 
 void FTPSession::doUser(char* cmd_argv[], int cmd_argc)
 {
+    // info->authenticated = false;    // gui lai USER thi phai dang nhap lai
     if(cmd_argc==2)
     {
         string username(cmd_argv[1]);
@@ -61,6 +68,7 @@ void FTPSession::doPass(char* cmd_argv[], int cmd_argc)
         if(getServerConfig()->authenticate(info->username,password))
         {
             info->loggedIn = true;
+            info->authenticated = true;
             response = "230 Login successful\r\n";
             slave->send(response);
             //info->status = STATUS_TO;
@@ -364,5 +372,361 @@ void FTPSession::doUnknown(char* cmd_argv[], int cmd_argc)
     response = "500 Unknown command\r\n" ;
     slave->send(response);
 }
+void FTPSession::sendReply(const string& msg, bool append)
+{
+    if(append)
+        response += msg;
+    else
+        response = msg;
+    slave->send(msg);
+}
+//Bình thường một lệnh chỉ có một câu trả lời, nên gọi sendReply("530 ...") là đủ. 
+// LIST thì khác: nó phải trả 150 trước, rồi gửi dữ liệu, rồi mới trả 226. 
+//Vì vậy lần gọi thứ hai dùng append = true để response chứa cả hai dòng. 
+//FTPServer đọc response này để ghi log sau mỗi lệnh.
+
+void FTPSession::closeDataChannel()
+{
+    delete info->dataListener;   // ~Socket() dong cong
+    info->dataListener = nullptr;
+    info->clearPasvParam();
+}
+//uc16
+void FTPSession::doPasv(char* cmd_argv[], int cmd_argc)
+{
+    if(!info->authenticated)    // tien dieu kien: client da dang nhap
+    {
+        sendReply("530 Please login with USER and PASS\r\n");
+        return;
+    }
+
+    closeDataChannel();         // PASV lan truoc (neu co) bi huy
+
+    string reply;
+    try
+    {
+        info->dataListener = new TcpServerSocket();
+        info->dataListener->setListen(0, 1);    // chon cong p ngau nhien (cong 0: he dieu hanh chon)
+        unsigned short p = info->dataListener->getLocalPort();
+
+        // Dia chi server: dia chi cuc bo cua kenh dieu khien, chinh la dia chi client da dung de toi server
+        string ip = slave->getLocalAddress();
+
+        info->setPasvParam(ip, p);              // tinh p1, p2 va luu vao FTPSessionInfo
+
+        const PasvParams& pp = info->pasvParams;
+        std::replace(ip.begin(), ip.end(), '.', ',');
+        reply = "227 Entering Passive Mode (" + ip + "," +
+                std::to_string(pp.p1) + "," + std::to_string(pp.p2) + ")\r\n";
+    }
+    catch(SocketException& e)
+    {
+        cerr << e.what() << endl;
+        closeDataChannel();
+        reply = "425 Can't open data connection\r\n";
+    }
+    sendReply(reply);   // ngoai try: loi gui qua kenh dieu khien se do startNewSession xu ly
+}
+//uc19
+void FTPSession::doList(char* cmd_argv[], int cmd_argc)
+{
+    FTPServerConfig* cfg = getServerConfig();
+
+    if(!info->authenticated)
+    {
+        sendReply("530 Please login with USER and PASS\r\n");
+        return;
+    }
+    if(!cfg->authorize(info->getUsername(), false))     // quyen doc
+    {
+        closeDataChannel();
+        sendReply("550 Permission denied\r\n");
+        return;
+    }
+    // Tien dieu kien: da PASV, thong tin ket noi du lieu da duoc luu trong phien
+    if(!info->pasvParams.valid || info->dataListener == nullptr)
+    {
+        sendReply("425 Use PASV first\r\n");
+        return;
+    }
+
+    // Lay duong dan; bo qua tuy chon dau lenh kieu "-a", "-l" ma client hay gui
+    string arg;
+    for(int i = 1; i < cmd_argc; i++)
+    {
+        if(arg.empty() && cmd_argv[i][0] == '-')
+            continue;
+        if(!arg.empty())
+            arg += ' ';
+        arg += cmd_argv[i];
+    }
+
+    // Chuan bi du lieu truoc khi tra 150 de bao loi som (550) neu co van de
+    fs::path real;
+    string virt;
+    string listing;
+    if(!cfg->resolvePath(info->currDir, arg, real, virt) || !cfg->dirExisted(real))
+    {
+        closeDataChannel();
+        sendReply("550 No such file or directory\r\n");
+        return;
+    }
+    if(!cfg->listDirectory(real, listing))
+    {
+        closeDataChannel();
+        sendReply("550 Can't read directory\r\n");
+        return;
+    }
+
+    sendReply("150 Here comes the directory listing\r\n");
+
+    string result;
+    try
+    {
+        std::unique_ptr<TcpSocket> data(info->dataListener->accept(DATA_ACCEPT_TIMEOUT));
+        if(!data)
+        {
+            result = "425 Can't open data connection (timeout)\r\n";
+        }
+        // Chi nhan ket noi du lieu tu cung may voi kenh dieu khien (tranh bi nguoi la chen vao)
+        else if(data->getRemoteIPv4Address() != slave->getRemoteIPv4Address())
+        {
+            result = "425 Can't open data connection\r\n";
+        }
+        else
+        {
+            data->send(listing);
+            result = "226 Directory send OK\r\n";
+        }
+    }   // data bi huy o day => ket noi du lieu dong truoc khi gui 226
+    catch(SocketException& e)
+    {
+        cerr << e.what() << endl;
+        result = "426 Connection closed; transfer aborted\r\n";
+    }
+
+    closeDataChannel();             // dong ket noi PASV; moi PASV chi dung cho mot lan truyen
+    sendReply(result, true);
+}
+
+// Ghep cac tham so tu vi tri 1 tro di thanh mot xau (ten thu muc co the chua dau cach)
+static string joinArgs(char* cmd_argv[], int cmd_argc)
+{
+    string arg;
+    for(int i = 1; i < cmd_argc; i++)
+    {
+        if(i > 1)
+            arg += ' ';
+        arg += cmd_argv[i];
+    }
+    return arg;
+}
+
+//uc 17  MKD <ten thu muc>: tao thu muc moi 
+void FTPSession::doMkd(char* cmd_argv[], int cmd_argc)
+{
+    FTPServerConfig* cfg = getServerConfig();
+
+    if(!info->authenticated)
+    {
+        sendReply("530 Please login with USER and PASS\r\n");
+        return;
+    }
+    if(cmd_argc < 2)                                    // 3a: sai cu phap
+    {
+        sendReply("501 Invalid parameter\r\n");
+        return;
+    }
+    if(!cfg->authorize(info->getUsername(), true))      // 4a: khong du quyen ghi
+    {
+        sendReply("550 Permission denied\r\n");
+        return;
+    }
+    string arg = joinArgs(cmd_argv, cmd_argc);
+    fs::path real;
+    string virt;
+    if(!cfg->resolvePath(info->currDir, arg, real, virt) || virt == "/")
+    {
+        sendReply("550 Invalid directory name\r\n");
+        return;
+    }
+    if(cfg->dirExisted(real))                           // 5a: da ton tai
+    {
+        sendReply("550 Directory already exists\r\n");
+        return;
+    }
+    if(!cfg->createFolder(real))
+    {
+        sendReply("550 Failed to create directory\r\n");
+        return;
+    }
+    // Theo RFC 959: dau " trong ten phai viet doi thanh ""
+    string quoted;
+    for(char c : virt)
+    {
+        if(c == '"')
+            quoted += '"';
+        quoted += c;
+    }
+    sendReply("257 \"" + quoted + "\" directory created\r\n");
+}
+
+// uc 18 CWD: doi thu muc lam viec cua phien 
+void FTPSession::doCwd(char* cmd_argv[], int cmd_argc)
+{
+    FTPServerConfig* cfg = getServerConfig();
+
+    if(!info->authenticated)
+    {
+        sendReply("530 Please login with USER and PASS\r\n");
+        return;
+    }
+    if(cmd_argc < 2)
+    {
+        sendReply("501 Invalid parameter\r\n");
+        return;
+    }
+    string arg = joinArgs(cmd_argv, cmd_argc);
+    fs::path real;
+    string virt;
+    if(!cfg->resolvePath(info->currDir, arg, real, virt) || !cfg->folderExisted(real))
+    {
+        sendReply("550 No such directory\r\n");         // 4a: khong ton tai
+        return;
+    }
+    info->setCurrDir(virt);
+    sendReply("250 Directory successfully changed\r\n");
+}
 
 
+// uc21 DELE <ten tep>: xoa mot tep 
+void FTPSession::doDele(char* cmd_argv[], int cmd_argc)
+{
+    FTPServerConfig* cfg = getServerConfig();
+
+    if(!info->authenticated)
+    {
+        sendReply("530 Please login with USER and PASS\r\n");
+        return;
+    }
+    if(cmd_argc < 2)
+    {
+        sendReply("501 Invalid parameter\r\n");
+        return;
+    }
+    if(!cfg->authorize(info->getUsername(), true))      // can quyen ghi
+    {
+        sendReply("550 Permission denied\r\n");
+        return;
+    }
+    string arg = joinArgs(cmd_argv, cmd_argc);
+    fs::path real;
+    string virt;
+    // Chi xoa tep thuong: thu muc, hoac duong dan khong ton tai deu bao "File unavailable"
+    if(!cfg->resolvePath(info->currDir, arg, real, virt) || !cfg->fileExisted(real))
+    {
+        sendReply("550 File unavailable\r\n");
+        return;
+    }
+    if(!cfg->deleteFile(real))
+    {
+        sendReply("550 Failed to delete file\r\n");
+        return;
+    }
+    sendReply("250 File deleted successfully\r\n");
+}
+
+// uc20  STOR <ten tep>: nhan tep tu client qua kenh du lieu PASV va ghi len server 
+void FTPSession::doStor(char* cmd_argv[], int cmd_argc)
+{
+    FTPServerConfig* cfg = getServerConfig();
+
+    if(!info->authenticated)
+    {
+        sendReply("530 Please login with USER and PASS\r\n");
+        return;
+    }
+    if(!cfg->authorize(info->getUsername(), true))      // can quyen ghi
+    {
+        closeDataChannel();
+        sendReply("550 Permission denied\r\n");
+        return;
+    }
+    if(cmd_argc < 2)
+    {
+        closeDataChannel();
+        sendReply("501 Invalid parameter\r\n");
+        return;
+    }
+    if(!info->pasvParams.valid || info->dataListener == nullptr)
+    {
+        sendReply("425 Use PASV first\r\n");
+        return;
+    }
+
+    string arg = joinArgs(cmd_argv, cmd_argc);
+    fs::path real;
+    string virt;
+    std::ofstream out;
+    // Mo tep truoc khi tra 150 de bao loi som (550) neu khong ghi duoc
+    if(!cfg->resolvePath(info->currDir, arg, real, virt) || virt == "/"
+       || !cfg->openForStore(real, out))
+    {
+        closeDataChannel();
+        sendReply("550 Can't create file\r\n");
+        return;
+    }
+
+    sendReply("150 Ok to send data\r\n");
+
+    string result;
+    bool ok = false;
+    try
+    {
+        std::unique_ptr<TcpSocket> data(info->dataListener->accept(DATA_ACCEPT_TIMEOUT));
+        if(!data)
+        {
+            result = "425 Can't open data connection (timeout)\r\n";
+        }
+        else if(data->getRemoteIPv4Address() != slave->getRemoteIPv4Address())
+        {
+            result = "425 Can't open data connection\r\n";
+        }
+        else
+        {
+            char buf[4096];
+            int n;
+            // recv tra 0 khi client dong ket noi du lieu = het tep
+            while((n = data->recv(buf, sizeof(buf))) > 0)
+            {
+                out.write(buf, n);
+                if(!out)
+                    break;
+            }
+            out.flush();
+            if(out)
+            {
+                ok = true;
+                result = "226 Transfer complete\r\n";
+            }
+            else
+                result = "451 Failed to write file\r\n";
+        }
+    }
+    catch(SocketException& e)
+    {
+        cerr << e.what() << endl;
+        result = "426 Connection closed; transfer aborted\r\n";
+    }
+
+    out.close();
+    if(!ok)
+    {
+        std::error_code ec;
+        fs::remove(real, ec);       // bo tep ghi do dang
+    }
+    closeDataChannel();
+    sendReply(result, true);
+}
+
+//tung tung tung sahur 
